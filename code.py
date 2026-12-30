@@ -1,1517 +1,613 @@
 
-import configparser
 import hashlib
 import os
-import shutil
-import subprocess
-import sys
 import tkinter as tk
-from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from tkinter import messagebox, ttk
 
-try:
-    import psycopg2
-    import psycopg2.extras
-    from psycopg2 import sql
-except ImportError:
-    _root = tk.Tk()
-    _root.withdraw()
-    messagebox.showerror(
-        "psycopg2 missing",
-        "PostgreSQL library install nahi hai.\n\nTerminal mein ye chalayein:\n"
-        "pip install psycopg2-binary",
-    )
-    sys.exit(1)
+import psycopg2
 
-try:
-    import win32print          # Windows par thermal printer ke liye (pip install pywin32)
-except ImportError:
-    win32print = None
+APP_NAME = "City Pharmacy"
+ADDRESS = "GT Road, Near Askari Bank, Mian Channu"
+LOW_STOCK = 10                  
+EXPIRY_DAYS = 90                
+WIDTH = 42                      
+DB = dict(host="localhost", port=5432, dbname="pharmacy_db", user="postgres", password="shah123")   # <-- apna password likhein
+SIDE, GREEN, BG, DARK = "#134e4a", "#0f766e", "#f1f5f9", "#042f2e"
+TABLES = """CREATE TABLE IF NOT EXISTS users(username VARCHAR(50) PRIMARY KEY, password_hash TEXT NOT NULL, role VARCHAR(10) NOT NULL DEFAULT 'admin');
+    CREATE TABLE IF NOT EXISTS medicines(id SERIAL PRIMARY KEY, name VARCHAR(100) NOT NULL, company VARCHAR(100) NOT NULL DEFAULT '',
+        price NUMERIC(10,2) NOT NULL CHECK (price >= 0), quantity INTEGER NOT NULL CHECK (quantity >= 0), expiry DATE NOT NULL);
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_medicines_name ON medicines (LOWER(name));
+    CREATE TABLE IF NOT EXISTS sales(id SERIAL PRIMARY KEY, sale_time TIMESTAMP NOT NULL DEFAULT NOW(), cashier VARCHAR(50) NOT NULL,
+        subtotal NUMERIC(12,2) NOT NULL, discount NUMERIC(12,2) NOT NULL, total NUMERIC(12,2) NOT NULL, discount_percent NUMERIC(5,2) NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS sale_items(id SERIAL PRIMARY KEY, sale_id INTEGER NOT NULL REFERENCES sales(id), medicine_name VARCHAR(100) NOT NULL,
+        price NUMERIC(10,2) NOT NULL, quantity INTEGER NOT NULL, line_total NUMERIC(12,2) NOT NULL);
+    CREATE TABLE IF NOT EXISTS stock_log(id SERIAL PRIMARY KEY, log_time TIMESTAMP NOT NULL DEFAULT NOW(), medicine_name VARCHAR(100) NOT NULL,
+        change INTEGER NOT NULL, reason VARCHAR(200) NOT NULL, username VARCHAR(50) NOT NULL);"""
 
-# ============================ SETTINGS ============================
-APP_NAME = "My Pharmacy"          # Apni dukaan ka naam
-LOW_STOCK_LIMIT = 10              # Is se kam ya barabar stock = "Low"
-EXPIRY_WARNING_DAYS = 90          # Itne din mein expire hone wali dawai alert mein
-CONFIG_FILE = "config.ini"        # Database ki settings yahan save hoti hain
-RECEIPT_FOLDER = "receipts"       # Har bill ki receipt yahan save hoti hai
-DEFAULT_DB = {
-    "host": "localhost",
-    "port": "5432",
-    "dbname": "pharmacy_db",
-    "user": "postgres",
-    "password": "",
-}
+root = content = conn = None    
+current_user = ""
+cart = {}                      
+box = {}                        
 
-DEFAULT_PRINTER = {"name": "", "paper": "80mm", "auto_print": "yes"}
-BACKUP_FOLDER = "backups"         # Har din ka backup (CSV files) yahan banta hai
-BACKUP_KEEP = 30                  # Itne purane backups rakhe jayenge
-BACKUP_TABLES = ["users", "medicines", "sales", "sale_items", "stock_log"]
-
-C = {  # colors
-    "bg": "#f1f5f9", "card": "#ffffff", "border": "#e2e8f0",
-    "side": "#134e4a", "side_hover": "#0f766e", "side_text": "#ccfbf1",
-    "primary": "#0f766e", "primary_dark": "#115e59",
-    "danger": "#dc2626", "danger_dark": "#b91c1c",
-    "neutral": "#64748b", "neutral_dark": "#475569",
-    "text": "#0f172a", "muted": "#64748b", "select": "#99f6e4",
-    "expired": "#fee2e2", "low": "#fef3c7",
-}
-
-
-# ============================ HELPERS ============================
-def money(value):
-    return f"Rs. {float(value):,.2f}"
-
-
-def parse_float(text, label, minimum=0.0):
+# DATABASE 
+def connect_database():
+    global conn
     try:
-        value = float(str(text).strip())
-    except ValueError:
-        raise ValueError(f"{label} must be a number.") from None
-    if value < minimum:
-        raise ValueError(f"{label} cannot be less than {minimum:g}.")
-    return value
+        conn = psycopg2.connect(**DB, connect_timeout=5)
+    except Exception as error:
+        messagebox.showerror("Database error", "Could not connect. Check the password at the top of this file\nand that the database pharmacy_db exists.\n\n" + str(error))
+        return False
+    run(TABLES)
+    if run("SELECT COUNT(*) FROM users", fetch=True)[0][0] == 0:
+        run("INSERT INTO users VALUES (%s, %s, 'admin')", ("admin", hash_password("admin123")))
+    return True
 
-
-def parse_int(text, label, minimum=0):
+def run(sql, params=(), fetch=False):
     try:
-        value = int(str(text).strip())
-    except ValueError:
-        raise ValueError(f"{label} must be a whole number.") from None
-    if value < minimum:
-        raise ValueError(f"{label} cannot be less than {minimum}.")
-    return value
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall() if fetch else []
+        conn.commit()
+        return rows
+    except Exception:
+        conn.rollback()
+        raise
 
-
-def parse_date(text, label):
-    try:
-        return datetime.strptime(str(text).strip(), "%Y-%m-%d").date()
-    except ValueError:
-        raise ValueError(f"{label} must be in YYYY-MM-DD format (e.g. 2027-12-31).") from None
-
-
+# SMALL HELPERS 
 def hash_password(password, salt=None):
-    """Password seedha save nahi hota, uska salted hash save hota hai."""
     salt = salt or os.urandom(16).hex()
-    digest = hashlib.pbkdf2_hmac(
-        "sha256", password.encode(), bytes.fromhex(salt), 100_000
-    ).hex()
-    return f"{salt}${digest}"
-
+    return salt + "$" + hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 100000).hex()
 
 def check_password(password, stored):
-    salt = stored.split("$")[0]
-    return hash_password(password, salt) == stored
+    return hash_password(password, stored.split("$")[0]) == stored
 
-
-def medicine_status(row):
-    if row["expiry"] < date.today():
-        return "Expired", ("expired",)
-    if row["quantity"] <= LOW_STOCK_LIMIT:
-        return "Low", ("low",)
-    return "OK", ()
-
-
-def build_receipt(sale_id, cashier, when, items, subtotal, discount, total,
-                  discount_percent=0, width=None):
-    w = width or receipt_width()
-    line, dash = "=" * w, "-" * w
-    out = [
-        line, APP_NAME.center(w), line,
-        f"Bill No : {sale_id}",
-        f"Date    : {when.strftime('%Y-%m-%d %H:%M:%S')}",
-        f"Cashier : {cashier}",
-        dash,
-    ]
-    if w >= 40:                                   # 80mm paper
-        name_w = w - 24
-        out += [f"{'Item':<{name_w}}{'Qty':>5}{'Price':>8}{'Total':>11}", dash]
-        for i in items:
-            out.append(f"{i['name'][:name_w - 1]:<{name_w}}{i['qty']:>5}"
-                       f"{i['price']:>8.2f}{i['price'] * i['qty']:>11.2f}")
-    else:                                         # 58mm paper: do line per item
-        out += ["Item", dash]
-        for i in items:
-            out.append(i["name"][:w])
-            out.append(f"  {i['qty']} x {i['price']:.2f}".ljust(w - 10)
-                       + f"{i['price'] * i['qty']:>10.2f}")
-    label_w = w - 11
-    out.append(dash)
-    out.append(f"{'Subtotal':<{label_w}}{float(subtotal):>11.2f}")
-    if float(discount) > 0:
-        label = f"Discount ({float(discount_percent):g}%)"
-        out.append(f"{label:<{label_w}}{-float(discount):>11.2f}")
-    out += [f"{'TOTAL':<{label_w}}{float(total):>11.2f}", line,
-            "Thank you, get well soon!".center(w)]
-    return "\n".join(out)
-
-
-def save_receipt(sale_id, text):
-    os.makedirs(RECEIPT_FOLDER, exist_ok=True)
-    path = os.path.join(RECEIPT_FOLDER, f"bill_{sale_id}.txt")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(text)
-    return path
-
-
-def escpos_bytes(text):
-    """ESC/POS commands: printer reset + text + paper feed + cut."""
-    return b"\x1b@" + text.encode("cp437", errors="replace") + b"\n\n\n\n\n" + b"\x1dV\x42\x00"
-
-
-def list_printers():
-    if win32print is None:
-        return []
-    flags = win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS
-    return [p[2] for p in win32print.EnumPrinters(flags)]
-
-
-def print_thermal(text):
-    """Receipt seedha thermal printer ko bhejta hai (RAW / ESC-POS)."""
-    cfg = load_printer_config()
-    data = escpos_bytes(text)
-    name = cfg["name"].strip()
-    if win32print is not None:                       # Windows
-        printer = name or win32print.GetDefaultPrinter()
-        handle = win32print.OpenPrinter(printer)
-        try:
-            win32print.StartDocPrinter(handle, 1, ("Pharmacy Receipt", None, "RAW"))
-            try:
-                win32print.StartPagePrinter(handle)
-                win32print.WritePrinter(handle, data)
-                win32print.EndPagePrinter(handle)
-            finally:
-                win32print.EndDocPrinter(handle)
-        finally:
-            win32print.ClosePrinter(handle)
-        return
-    if sys.platform.startswith("win"):
-        raise RuntimeError("Thermal printing ke liye pehle ye chalayein:  pip install pywin32")
-    command = ["lp", "-o", "raw"] + (["-d", name] if name else [])   # Linux / Mac
-    subprocess.run(command, input=data, check=True)
-
-
-def backup_exists_today():
-    if not os.path.isdir(BACKUP_FOLDER):
-        return False
-    today = date.today().isoformat()
-    return any(name.startswith(today) for name in os.listdir(BACKUP_FOLDER))
-
-
-def make_backup(db):
-    """Saari tables CSV files mein export karta hai (Excel mein bhi khul jati hain)."""
-    folder = os.path.join(BACKUP_FOLDER, datetime.now().strftime("%Y-%m-%d_%H%M%S"))
-    os.makedirs(folder, exist_ok=True)
+def read_number(text, kind):
     try:
-        with db.conn.cursor() as cur:
-            for table in BACKUP_TABLES:
-                with open(os.path.join(folder, f"{table}.csv"), "w",
-                          encoding="utf-8", newline="") as f:
-                    cur.copy_expert(f"COPY (SELECT * FROM {table}) TO STDOUT WITH CSV HEADER", f)
-    finally:
-        db.conn.rollback()          # sirf parha hai, transaction band kar dete hain
-    old = sorted(d for d in os.listdir(BACKUP_FOLDER)
-                 if os.path.isdir(os.path.join(BACKUP_FOLDER, d)))
-    for name in old[:-BACKUP_KEEP]:
-        shutil.rmtree(os.path.join(BACKUP_FOLDER, name), ignore_errors=True)
-    return folder
-
-
-# ============================ CONFIG ============================
-def _read_config():
-    cfg = configparser.ConfigParser(interpolation=None)
-    if os.path.exists(CONFIG_FILE):
-        cfg.read(CONFIG_FILE, encoding="utf-8")
-    return cfg
-
-
-def _load_section(section, defaults):
-    data = dict(defaults)
-    cfg = _read_config()
-    if cfg.has_section(section):
-        data.update(dict(cfg[section]))
-    return data
-
-
-def _save_section(section, data):
-    cfg = _read_config()
-    cfg[section] = {k: str(v) for k, v in data.items()}
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        cfg.write(f)
-
-
-def load_db_config():
-    return _load_section("database", DEFAULT_DB)
-
-
-def save_db_config(data):
-    _save_section("database", data)
-
-
-def load_printer_config():
-    return _load_section("printer", DEFAULT_PRINTER)
-
-
-def save_printer_config(data):
-    _save_section("printer", data)
-
-
-def receipt_width():
-    return 32 if load_printer_config()["paper"] == "58mm" else 42
-
-
-# ============================ DATABASE ============================
-def conn_params(cfg, dbname=None):
-    return dict(
-        host=cfg["host"], port=int(cfg["port"]), dbname=dbname or cfg["dbname"],
-        user=cfg["user"], password=cfg["password"], connect_timeout=5,
-    )
-
-
-def ensure_database(cfg):
-    """Agar database maujood nahi to bana deta hai."""
-    try:
-        psycopg2.connect(**conn_params(cfg)).close()
-        return
-    except psycopg2.OperationalError as first_error:
-        try:
-            admin = psycopg2.connect(**conn_params(cfg, dbname="postgres"))
-            admin.autocommit = True
-            with admin.cursor() as cur:
-                cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(cfg["dbname"])))
-            admin.close()
-        except psycopg2.Error:
-            raise first_error from None
-
-
-class Database:
-    def __init__(self, cfg):
-        self.conn = psycopg2.connect(**conn_params(cfg))
-
-    @contextmanager
-    def transaction(self):
-        """Sab kuch ek saath save hota hai, error aaye to sab wapas (rollback)."""
-        cur = self.conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
-        try:
-            yield cur
-            self.conn.commit()
-        except Exception:
-            self.conn.rollback()
-            raise
-        finally:
-            cur.close()
-
-    def run(self, query, params=None, fetch="all"):
-        with self.transaction() as cur:
-            cur.execute(query, params)
-            if fetch == "all":
-                return cur.fetchall()
-            if fetch == "one":
-                return cur.fetchone()
+        return kind(text.strip())
+    except ValueError:
         return None
 
-    def init_schema(self):
-        self.run(
-            """
-            CREATE TABLE IF NOT EXISTS users(
-                username VARCHAR(50) PRIMARY KEY,
-                password_hash TEXT NOT NULL,
-                role VARCHAR(10) NOT NULL CHECK (role IN ('admin', 'cashier'))
-            );
-            CREATE TABLE IF NOT EXISTS medicines(
-                id SERIAL PRIMARY KEY,
-                name VARCHAR(100) NOT NULL,
-                company VARCHAR(100) NOT NULL DEFAULT '',
-                price NUMERIC(10,2) NOT NULL CHECK (price >= 0),
-                quantity INTEGER NOT NULL CHECK (quantity >= 0),
-                expiry DATE NOT NULL
-            );
-            CREATE UNIQUE INDEX IF NOT EXISTS ux_medicines_name ON medicines (LOWER(name));
-            CREATE TABLE IF NOT EXISTS sales(
-                id SERIAL PRIMARY KEY,
-                sale_time TIMESTAMP NOT NULL DEFAULT NOW(),
-                cashier VARCHAR(50) NOT NULL,
-                subtotal NUMERIC(12,2) NOT NULL,
-                discount NUMERIC(12,2) NOT NULL,
-                total NUMERIC(12,2) NOT NULL
-            );
-            ALTER TABLE sales ADD COLUMN IF NOT EXISTS discount_percent NUMERIC(5,2) NOT NULL DEFAULT 0;
-            CREATE TABLE IF NOT EXISTS sale_items(
-                id SERIAL PRIMARY KEY,
-                sale_id INTEGER NOT NULL REFERENCES sales(id),
-                medicine_name VARCHAR(100) NOT NULL,
-                price NUMERIC(10,2) NOT NULL,
-                quantity INTEGER NOT NULL,
-                line_total NUMERIC(12,2) NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS stock_log(
-                id SERIAL PRIMARY KEY,
-                log_time TIMESTAMP NOT NULL DEFAULT NOW(),
-                medicine_name VARCHAR(100) NOT NULL,
-                change INTEGER NOT NULL,
-                reason VARCHAR(200) NOT NULL,
-                username VARCHAR(50) NOT NULL
-            );
-            """,
-            fetch=None,
-        )
-        if self.run("SELECT COUNT(*) AS n FROM users", fetch="one")["n"] == 0:
-            self.run(
-                "INSERT INTO users VALUES (%s, %s, %s)",
-                ("admin", hash_password("admin123"), "admin"),
-                fetch=None,
-            )
+def read_date(text):
+    try:
+        return datetime.strptime(text.strip(), "%Y-%m-%d").date()
+    except ValueError:
+        return None
 
-    def search_medicines(self, term=""):
-        like = f"%{term.strip()}%"
-        return self.run(
-            "SELECT * FROM medicines WHERE name ILIKE %s OR company ILIKE %s ORDER BY name",
-            (like, like),
-        )
+def status_of(expiry, quantity):
+    if expiry < date.today():
+        return "Expired", "expired"
+    if expiry <= date.today() + timedelta(days=EXPIRY_DAYS):
+        return "Expiring Soon", "low"
+    if quantity <= LOW_STOCK:
+        return "Low", "low"
+    return "OK", ""
 
-    def save_sale(self, cashier, items, subtotal, discount_percent, discount, total):
-        """Bill, bill ki items, stock kam karna aur stock log: sab ek transaction mein."""
-        with self.transaction() as cur:
-            cur.execute(
-                "INSERT INTO sales(cashier, subtotal, discount_percent, discount, total) "
-                "VALUES (%s, %s, %s, %s, %s) RETURNING id, sale_time",
-                (cashier, subtotal, discount_percent, discount, total),
-            )
-            sale = cur.fetchone()
-            for item in items:
-                cur.execute(
-                    "UPDATE medicines SET quantity = quantity - %s "
-                    "WHERE id = %s AND quantity >= %s",
-                    (item["qty"], item["id"], item["qty"]),
-                )
-                if cur.rowcount == 0:
-                    raise ValueError(f"Not enough stock for {item['name']}.")
-                cur.execute(
-                    "INSERT INTO sale_items(sale_id, medicine_name, price, quantity, line_total) "
-                    "VALUES (%s, %s, %s, %s, %s)",
-                    (sale["id"], item["name"], item["price"], item["qty"],
-                     round(item["price"] * item["qty"], 2)),
-                )
-                cur.execute(
-                    "INSERT INTO stock_log(medicine_name, change, reason, username) "
-                    "VALUES (%s, %s, %s, %s)",
-                    (item["name"], -item["qty"], f"Bill #{sale['id']}", cashier),
-                )
-        return sale["id"], sale["sale_time"]
+def set_entry(entry, text):
+    entry.delete(0, "end")
+    entry.insert(0, text)
 
+def receipt_row(label, amount):
+    return label.ljust(WIDTH - 11) + format(amount, ".2f").rjust(11)
 
-# ============================ STYLE & WIDGET HELPERS ============================
-def setup_style(root):
-    s = ttk.Style(root)
-    s.theme_use("clam")
-    s.configure(".", font=("Segoe UI", 10), background=C["bg"], foreground=C["text"])
-    s.configure("TFrame", background=C["bg"])
-    s.configure("Card.TFrame", background=C["card"])
-    s.configure("TLabel", background=C["bg"], foreground=C["text"])
-    s.configure("Card.TLabel", background=C["card"])
-    s.configure("Title.TLabel", font=("Segoe UI", 18, "bold"), foreground=C["primary_dark"])
-    s.configure("CardTitle.TLabel", font=("Segoe UI", 12, "bold"), background=C["card"],
-                foreground=C["primary_dark"])
-    s.configure("CardBig.TLabel", font=("Segoe UI", 14, "bold"), background=C["card"],
-                foreground=C["primary_dark"])
-    s.configure("TEntry", padding=5)
-    s.configure("TCombobox", padding=5)
-    s.configure("Treeview", rowheight=28, background="white", fieldbackground="white",
-                borderwidth=0)
-    s.configure("Treeview.Heading", font=("Segoe UI", 10, "bold"), background=C["primary"],
-                foreground="white", relief="flat", padding=6)
-    s.map("Treeview.Heading", background=[("active", C["primary_dark"])])
-    s.map("Treeview", background=[("selected", C["select"])],
-          foreground=[("selected", C["text"])])
-    for name, color, hover in (
-        ("Primary", C["primary"], C["primary_dark"]),
-        ("Danger", C["danger"], C["danger_dark"]),
-        ("Neutral", C["neutral"], C["neutral_dark"]),
-    ):
-        s.configure(f"{name}.TButton", background=color, foreground="white",
-                    font=("Segoe UI", 10, "bold"), padding=(14, 8), borderwidth=0)
-        s.map(f"{name}.TButton", background=[("active", hover)])
+def make_receipt(sale_id, when, items, subtotal, percent, discount, total):
+    n = WIDTH - 25
+    lines = ["=" * WIDTH, APP_NAME.center(WIDTH), ADDRESS.center(WIDTH), "=" * WIDTH, "Bill No : " + str(sale_id),
+             "Date    : " + when.strftime("%Y-%m-%d %H:%M:%S"), "Cashier : " + current_user, "-" * WIDTH,
+             "Item".ljust(n) + "Qty".rjust(4) + "Price".rjust(10) + "Total".rjust(11), "-" * WIDTH]
+    for name, qty, price in items:
+        lines.append(name[:n].ljust(n) + str(qty).rjust(4) + format(price, ".2f").rjust(10) + format(price * qty, ".2f").rjust(11))
+    lines += ["-" * WIDTH, receipt_row("Subtotal", subtotal)]
+    if discount > 0:
+        lines.append(receipt_row("Discount (" + format(percent, "g") + "%)", -discount))
+    return "\n".join(lines + [receipt_row("TOTAL", total), "=" * WIDTH, "Thank you, get well soon!".center(WIDTH)])
 
+def show_receipt(text, sale_id):
+    os.makedirs("receipts", exist_ok=True)
+    with open("receipts/bill_" + str(sale_id) + ".txt", "w", encoding="utf-8") as f:
+        f.write(text)
+    window = tk.Toplevel(root)
+    window.title("Receipt - Bill #" + str(sale_id) + "  (saved in the receipts folder)")
+    receipt = tk.Text(window, width=WIDTH + 4, height=26, font=("Courier New", 10))
+    receipt.insert("1.0", text)
+    receipt.pack(padx=10, pady=10)
 
-def make_table(parent, columns, height=12):
-    """columns = [(id, heading, width, anchor), ...]"""
-    frame = ttk.Frame(parent)
-    tree = ttk.Treeview(frame, columns=[c[0] for c in columns], show="headings",
-                        height=height, selectmode="browse")
-    for cid, heading, width, anchor in columns:
-        tree.heading(cid, text=heading)
-        tree.column(cid, width=width, anchor=anchor)
-    bar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
-    tree.configure(yscrollcommand=bar.set)
-    tree.pack(side="left", fill="both", expand=True)
+# SCREEN HELPERS 
+def make_button(parent, text, command, color=GREEN):
+    return tk.Button(parent, text=text, command=command, bg=color, fg="white", activebackground=color, activeforeground="white", relief="flat", padx=14, pady=5)
+
+def make_frame(parent, side="top", fill="x", padx=20, pady=0, bg=BG):
+    frame = tk.Frame(parent, bg=bg)
+    frame.pack(side=side, fill=fill, expand=(fill == "both"), padx=padx, pady=pady)
+    return frame
+
+def make_card(parent, title):
+    card = tk.Frame(parent, bg="white", padx=16, pady=16)
+    card.pack(side="right", fill="y", padx=(16, 0))
+    tk.Label(card, text=title, font=("Segoe UI", 12, "bold"), bg="white", fg=DARK).pack(anchor="w", pady=(0, 8))
+    return card
+
+def make_entry(parent, key, width=12, text="", on_key=None):
+    box[key] = ttk.Entry(parent, width=width)
+    box[key].insert(0, text)
+    box[key].pack(side="left", padx=6)
+    if on_key is not None:
+        box[key].bind("<KeyRelease>", on_key)
+
+def form_entry(parent, key, label, show=""):
+    tk.Label(parent, text=label, bg="white").pack(anchor="w")
+    box[key] = ttk.Entry(parent, width=26, show=show)
+    box[key].pack(fill="x", pady=(0, 8))
+
+def make_table(parent, columns, widths, height=10, side="top"):
+    frame = tk.Frame(parent)
+    frame.pack(side=side, fill="both", expand=True)
+    table = ttk.Treeview(frame, columns=columns, show="headings", height=height)
+    for column, width in zip(columns, widths):
+        table.heading(column, text=column)
+        table.column(column, width=width)
+    bar = ttk.Scrollbar(frame, orient="vertical", command=table.yview)
+    table.configure(yscrollcommand=bar.set)
+    table.pack(side="left", fill="both", expand=True)
     bar.pack(side="right", fill="y")
-    tree.tag_configure("expired", background=C["expired"])
-    tree.tag_configure("low", background=C["low"])
-    return frame, tree
-
-
-def fill_table(tree, rows):
-    """rows = [(iid_or_None, values, tags), ...]"""
-    tree.delete(*tree.get_children())
-    for iid, values, tags in rows:
-        tree.insert("", "end", iid=iid, values=values, tags=tags)
-
-
-def card_frame(parent):
-    return tk.Frame(parent, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
-
-
-def center_window(win, width, height):
-    win.update_idletasks()
-    x = (win.winfo_screenwidth() - width) // 2
-    y = (win.winfo_screenheight() - height) // 2
-    win.geometry(f"{width}x{height}+{x}+{y}")
-
-
-# ============================ DIALOGS ============================
-class DbSettingsDialog(tk.Toplevel):
-    def __init__(self, parent, cfg, error):
-        super().__init__(parent)
-        self.title("Database Settings")
-        self.configure(bg=C["bg"])
-        self.resizable(False, False)
-        self.transient(parent)
-        self.saved = False
-        self.vars = {}
-
-        frame = ttk.Frame(self, padding=20)
-        frame.pack()
-        ttk.Label(frame, text="Could not connect to PostgreSQL",
-                  style="Title.TLabel").grid(row=0, column=0, columnspan=2, sticky="w")
-        tk.Label(frame, text=error.strip()[:300], fg=C["danger"], bg=C["bg"], wraplength=400,
-                 justify="left").grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 12))
-        fields = [("host", "Host"), ("port", "Port"), ("dbname", "Database name"),
-                  ("user", "User"), ("password", "Password")]
-        for r, (key, label) in enumerate(fields, start=2):
-            ttk.Label(frame, text=label).grid(row=r, column=0, sticky="w", pady=4)
-            var = tk.StringVar(value=cfg[key])
-            ttk.Entry(frame, textvariable=var, width=30,
-                      show="*" if key == "password" else "").grid(row=r, column=1, pady=4)
-            self.vars[key] = var
-        buttons = ttk.Frame(frame)
-        buttons.grid(row=8, column=0, columnspan=2, pady=(14, 0), sticky="e")
-        ttk.Button(buttons, text="Quit", style="Neutral.TButton",
-                   command=self.destroy).pack(side="right", padx=(8, 0))
-        ttk.Button(buttons, text="Save & Retry", style="Primary.TButton",
-                   command=self.save).pack(side="right")
-        center_window(self, 460, 430)
-        self.grab_set()
-
-    def save(self):
-        data = {k: v.get().strip() for k, v in self.vars.items()}
-        data["password"] = self.vars["password"].get()
-        save_db_config(data)
-        self.saved = True
-        self.destroy()
-
-
-class PrinterSettingsDialog(tk.Toplevel):
-    def __init__(self, parent):
-        super().__init__(parent)
-        self.title("Printer Settings")
-        self.configure(bg=C["bg"])
-        self.resizable(False, False)
-        self.transient(parent)
-        cfg = load_printer_config()
-        frame = ttk.Frame(self, padding=20)
-        frame.pack()
-        ttk.Label(frame, text="Thermal Printer", style="Title.TLabel").grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
-        ttk.Label(frame, text="Printer").grid(row=1, column=0, sticky="w", pady=5)
-        self.name_var = tk.StringVar(value=cfg["name"])
-        ttk.Combobox(frame, textvariable=self.name_var, values=list_printers(),
-                     width=34).grid(row=1, column=1, padx=(10, 0), pady=5)
-        ttk.Label(frame, text="Paper width").grid(row=2, column=0, sticky="w", pady=5)
-        self.paper_var = tk.StringVar(value=cfg["paper"])
-        ttk.Combobox(frame, textvariable=self.paper_var, values=["80mm", "58mm"],
-                     state="readonly", width=34).grid(row=2, column=1, padx=(10, 0), pady=5)
-        self.auto_var = tk.BooleanVar(value=cfg["auto_print"] == "yes")
-        ttk.Checkbutton(frame, text="Print receipt automatically after every sale",
-                        variable=self.auto_var).grid(row=3, column=0, columnspan=2,
-                                                     sticky="w", pady=8)
-        note = "Printer ka naam khali chhor dein to Windows ka default printer use hoga."
-        if win32print is None and sys.platform.startswith("win"):
-            note = "pywin32 install nahi hai. Terminal mein chalayein: pip install pywin32"
-        tk.Label(frame, text=note, bg=C["bg"], fg=C["muted"], wraplength=380,
-                 justify="left").grid(row=4, column=0, columnspan=2, sticky="w")
-        buttons = ttk.Frame(frame)
-        buttons.grid(row=5, column=0, columnspan=2, sticky="e", pady=(14, 0))
-        ttk.Button(buttons, text="Test Print", style="Neutral.TButton",
-                   command=self.test).pack(side="left", padx=(0, 8))
-        ttk.Button(buttons, text="Save", style="Primary.TButton",
-                   command=self.save).pack(side="left")
-        center_window(self, 500, 330)
-        self.grab_set()
-
-    def save(self, close=True):
-        save_printer_config({
-            "name": self.name_var.get().strip(),
-            "paper": self.paper_var.get(),
-            "auto_print": "yes" if self.auto_var.get() else "no",
-        })
-        if close:
-            self.destroy()
-
-    def test(self):
-        self.save(close=False)
-        width = receipt_width()
-        text = "\n".join(["=" * width, APP_NAME.center(width), "Printer test OK".center(width),
-                          datetime.now().strftime("%Y-%m-%d %H:%M").center(width), "=" * width])
-        try:
-            print_thermal(text)
-        except Exception as e:
-            messagebox.showerror("Printer error", f"Could not print:\n{e}", parent=self)
-
-
-class ChangePasswordDialog(tk.Toplevel):
-    def __init__(self, parent, db, username):
-        super().__init__(parent)
-        self.db, self.username = db, username
-        self.title("Change Password")
-        self.configure(bg=C["bg"])
-        self.resizable(False, False)
-        self.transient(parent)
-        frame = ttk.Frame(self, padding=20)
-        frame.pack()
-        self.vars = {}
-        for r, (key, label) in enumerate(
-            [("old", "Current password"), ("new", "New password"), ("again", "Confirm new password")]
-        ):
-            ttk.Label(frame, text=label).grid(row=r, column=0, sticky="w", pady=5)
-            var = tk.StringVar()
-            ttk.Entry(frame, textvariable=var, show="*", width=26).grid(row=r, column=1, pady=5, padx=(10, 0))
-            self.vars[key] = var
-        ttk.Button(frame, text="Change Password", style="Primary.TButton",
-                   command=self.submit).grid(row=3, column=0, columnspan=2, pady=(14, 0), sticky="e")
-        center_window(self, 400, 210)
-        self.grab_set()
-
-    def submit(self):
-        old, new, again = (self.vars[k].get() for k in ("old", "new", "again"))
-        row = self.db.run("SELECT password_hash FROM users WHERE username = %s",
-                          (self.username,), fetch="one")
-        if not row or not check_password(old, row["password_hash"]):
-            messagebox.showerror("Error", "Current password is wrong.", parent=self)
-            return
-        if len(new) < 4:
-            messagebox.showwarning("Weak password", "Password must be at least 4 characters.", parent=self)
-            return
-        if new != again:
-            messagebox.showwarning("Mismatch", "New passwords do not match.", parent=self)
-            return
-        self.db.run("UPDATE users SET password_hash = %s WHERE username = %s",
-                    (hash_password(new), self.username), fetch=None)
-        messagebox.showinfo("Done", "Password changed.", parent=self)
-        self.destroy()
-
-
-class ReceiptWindow(tk.Toplevel):
-    def __init__(self, parent, text, path=None):
-        super().__init__(parent)
-        self.title("Receipt")
-        self.configure(bg=C["bg"])
-        self.text = text
-        box = tk.Text(self, font=("Courier New", 10), width=48, height=24, relief="flat",
-                      padx=12, pady=12)
-        box.insert("1.0", text)
-        box.configure(state="disabled")
-        box.pack(padx=14, pady=(14, 8))
-        row = ttk.Frame(self)
-        row.pack(pady=(0, 10))
-        ttk.Button(row, text="Print", style="Primary.TButton",
-                   command=self.print_receipt).pack(side="left", padx=4)
-        ttk.Button(row, text="Close", style="Neutral.TButton",
-                   command=self.destroy).pack(side="left", padx=4)
-        if path:
-            tk.Label(self, text=f"Saved: {path}", bg=C["bg"], fg=C["muted"]).pack(pady=(0, 10))
-        center_window(self, 480, 560)
-
-    def print_receipt(self):
-        try:
-            print_thermal(self.text)
-        except Exception as e:
-            messagebox.showerror("Printer error", f"Could not print:\n{e}", parent=self)
-        else:
-            messagebox.showinfo("Printed", "Receipt sent to the printer.", parent=self)
-
-
-# ============================ PAGES ============================
-class Page(ttk.Frame):
-    def __init__(self, parent, app):
-        super().__init__(parent, padding=20)
-        self.app = app
-        self.db = app.db
-
-    def header(self, text):
-        ttk.Label(self, text=text, style="Title.TLabel").pack(anchor="w", pady=(0, 12))
-
-    def refresh(self):
-        pass
-
-
-class DashboardPage(Page):
-    def __init__(self, parent, app):
-        super().__init__(parent, app)
-        self.header("Dashboard")
-        cards = ttk.Frame(self)
-        cards.pack(fill="x")
-        self.vars = {}
-        specs = [("meds", "Total Medicines", C["primary"]),
-                 ("low", "Low Stock Items", "#d97706"),
-                 ("exp", "Expired / Expiring Soon", C["danger"]),
-                 ("sales", "Today's Sales", "#2563eb")]
-        for i, (key, title, color) in enumerate(specs):
-            card = card_frame(cards)
-            card.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 12, 0))
-            cards.columnconfigure(i, weight=1)
-            tk.Frame(card, bg=color, height=4).pack(fill="x")
-            tk.Label(card, text=title, bg=C["card"], fg=C["muted"]).pack(anchor="w", padx=14, pady=(10, 0))
-            var = tk.StringVar(value="0")
-            tk.Label(card, textvariable=var, bg=C["card"], fg=color,
-                     font=("Segoe UI", 22, "bold")).pack(anchor="w", padx=14, pady=(0, 12))
-            self.vars[key] = var
-
-        lists = ttk.Frame(self)
-        lists.pack(fill="both", expand=True, pady=(18, 0))
-        lists.columnconfigure((0, 1), weight=1, uniform="half")
-        lists.rowconfigure(1, weight=1)
-        ttk.Label(lists, text="Low stock", style="CardTitle.TLabel", background=C["bg"]).grid(
-            row=0, column=0, sticky="w", pady=(0, 6))
-        ttk.Label(lists, text="Expired / expiring soon", style="CardTitle.TLabel",
-                  background=C["bg"]).grid(row=0, column=1, sticky="w", padx=(12, 0), pady=(0, 6))
-        f1, self.low_tree = make_table(
-            lists, [("name", "Medicine", 200, "w"), ("qty", "Stock", 70, "center")], height=8)
-        f1.grid(row=1, column=0, sticky="nsew")
-        f2, self.exp_tree = make_table(
-            lists, [("name", "Medicine", 160, "w"), ("qty", "Stock", 60, "center"),
-                    ("expiry", "Expiry", 100, "center")], height=8)
-        f2.grid(row=1, column=1, sticky="nsew", padx=(12, 0))
-
-    def refresh(self):
-        limit = date.today() + timedelta(days=EXPIRY_WARNING_DAYS)
-        total = self.db.run("SELECT COUNT(*) AS n FROM medicines", fetch="one")["n"]
-        low = self.db.run(
-            "SELECT name, quantity FROM medicines WHERE quantity <= %s ORDER BY quantity, name",
-            (LOW_STOCK_LIMIT,))
-        expiring = self.db.run(
-            "SELECT name, quantity, expiry FROM medicines WHERE expiry <= %s ORDER BY expiry, name",
-            (limit,))
-        sales = self.db.run(
-            "SELECT COALESCE(SUM(total), 0) AS t FROM sales WHERE sale_time::date = %s",
-            (date.today(),), fetch="one")["t"]
-        self.vars["meds"].set(str(total))
-        self.vars["low"].set(str(len(low)))
-        self.vars["exp"].set(str(len(expiring)))
-        self.vars["sales"].set(money(sales))
-        fill_table(self.low_tree, [(None, (r["name"], r["quantity"]), ("low",)) for r in low])
-        today = date.today()
-        fill_table(self.exp_tree, [
-            (None, (r["name"], r["quantity"], r["expiry"]),
-             ("expired",) if r["expiry"] < today else ("low",))
-            for r in expiring])
-
-
-class MedicinesPage(Page):
-    COLUMNS = [("id", "ID", 50, "center"), ("name", "Name", 200, "w"),
-               ("company", "Company", 140, "w"), ("price", "Price", 90, "e"),
-               ("qty", "Stock", 70, "center"), ("expiry", "Expiry", 100, "center"),
-               ("status", "Status", 80, "center")]
-
-    def __init__(self, parent, app):
-        super().__init__(parent, app)
-        self.rows = {}
-        self.selected_id = None
-        self.header("Medicines")
-        bar = ttk.Frame(self)
-        bar.pack(fill="x", pady=(0, 10))
-        ttk.Label(bar, text="Search:").pack(side="left")
-        self.search_var = tk.StringVar()
-        ttk.Entry(bar, textvariable=self.search_var, width=32).pack(side="left", padx=8)
-        self.search_var.trace_add("write", lambda *_: self.refresh())
-
-        body = ttk.Frame(self)
-        body.pack(fill="both", expand=True)
-        if app.role == "admin":
-            self.build_form(body)
-        frame, self.tree = make_table(body, self.COLUMNS, height=16)
-        frame.pack(side="left", fill="both", expand=True)
-        self.tree.bind("<<TreeviewSelect>>", self.on_select)
-
-    def build_form(self, parent):
-        card = card_frame(parent)
-        card.pack(side="right", fill="y", padx=(16, 0))
-        inner = ttk.Frame(card, style="Card.TFrame", padding=16)
-        inner.pack()
-        ttk.Label(inner, text="Medicine Details", style="CardTitle.TLabel").pack(anchor="w", pady=(0, 8))
-        self.vars, self.entries = {}, {}
-        for key, label in [("name", "Name"), ("company", "Company"), ("price", "Price (Rs.)"),
-                           ("quantity", "Opening stock"), ("expiry", "Expiry (YYYY-MM-DD)")]:
-            ttk.Label(inner, text=label, style="Card.TLabel").pack(anchor="w")
-            var = tk.StringVar()
-            entry = ttk.Entry(inner, textvariable=var, width=28)
-            entry.pack(fill="x", pady=(0, 8))
-            self.vars[key], self.entries[key] = var, entry
-        for text, style, cmd in [("Add Medicine", "Primary", self.add),
-                                 ("Update Selected", "Neutral", self.update),
-                                 ("Delete Selected", "Danger", self.delete),
-                                 ("Clear Form", "Neutral", self.clear_form)]:
-            ttk.Button(inner, text=text, style=f"{style}.TButton", command=cmd).pack(fill="x", pady=3)
-        ttk.Label(inner, text="Stock badhane/kam karne ke liye\n'Stock' page use karein.",
-                  style="Card.TLabel", foreground=C["muted"]).pack(pady=(10, 0))
-
-    def refresh(self):
-        rows = self.db.search_medicines(self.search_var.get())
-        self.rows = {r["id"]: r for r in rows}
-        table = []
-        for r in rows:
-            status, tags = medicine_status(r)
-            table.append((str(r["id"]),
-                          (r["id"], r["name"], r["company"], f"{r['price']:.2f}",
-                           r["quantity"], r["expiry"], status), tags))
-        fill_table(self.tree, table)
-
-    def on_select(self, _event=None):
-        if self.app.role != "admin":
-            return
-        selected = self.tree.selection()
-        if not selected:
-            return
-        row = self.rows[int(selected[0])]
-        self.selected_id = row["id"]
-        self.entries["quantity"].configure(state="normal")
-        for key in ("name", "company", "price", "quantity", "expiry"):
-            self.vars[key].set(str(row[key] if key != "price" else f"{row['price']:.2f}"))
-        self.entries["quantity"].configure(state="readonly")
-
-    def clear_form(self):
-        self.selected_id = None
-        self.entries["quantity"].configure(state="normal")
-        for var in self.vars.values():
-            var.set("")
-        self.tree.selection_remove(*self.tree.selection())
-
-    def read_form(self):
-        name = self.vars["name"].get().strip()
-        if not name:
-            raise ValueError("Please enter the medicine name.")
-        company = self.vars["company"].get().strip()
-        price = parse_float(self.vars["price"].get(), "Price")
-        expiry = parse_date(self.vars["expiry"].get(), "Expiry date")
-        return name, company, price, expiry
-
-    def add(self):
-        if self.selected_id is not None:
-            messagebox.showinfo("Add Medicine", "Pehle 'Clear Form' dabayein, phir nayi dawai likhein.")
-            return
-        try:
-            name, company, price, expiry = self.read_form()
-            qty = parse_int(self.vars["quantity"].get() or "0", "Opening stock")
-        except ValueError as e:
-            messagebox.showwarning("Check input", str(e))
-            return
-        try:
-            with self.db.transaction() as cur:
-                cur.execute(
-                    "INSERT INTO medicines(name, company, price, quantity, expiry) "
-                    "VALUES (%s, %s, %s, %s, %s)", (name, company, price, qty, expiry))
-                if qty > 0:
-                    cur.execute(
-                        "INSERT INTO stock_log(medicine_name, change, reason, username) "
-                        "VALUES (%s, %s, %s, %s)", (name, qty, "Opening stock", self.app.user))
-        except psycopg2.IntegrityError:
-            messagebox.showwarning("Duplicate", "A medicine with this name already exists.")
-            return
-        self.clear_form()
-        self.refresh()
-
-    def update(self):
-        if self.selected_id is None:
-            messagebox.showinfo("Update", "Please select a medicine from the table first.")
-            return
-        try:
-            name, company, price, expiry = self.read_form()
-        except ValueError as e:
-            messagebox.showwarning("Check input", str(e))
-            return
-        try:
-            self.db.run(
-                "UPDATE medicines SET name=%s, company=%s, price=%s, expiry=%s WHERE id=%s",
-                (name, company, price, expiry, self.selected_id), fetch=None)
-        except psycopg2.IntegrityError:
-            messagebox.showwarning("Duplicate", "A medicine with this name already exists.")
-            return
-        self.clear_form()
-        self.refresh()
-
-    def delete(self):
-        if self.selected_id is None:
-            messagebox.showinfo("Delete", "Please select a medicine from the table first.")
-            return
-        name = self.rows[self.selected_id]["name"]
-        if messagebox.askyesno("Delete", f"Delete '{name}'? Old bills will stay safe."):
-            self.db.run("DELETE FROM medicines WHERE id = %s", (self.selected_id,), fetch=None)
-            self.clear_form()
-            self.refresh()
-
-
-class StockPage(Page):
-    def __init__(self, parent, app):
-        super().__init__(parent, app)
-        self.options = {}
-        self.header("Stock Management")
-        body = ttk.Frame(self)
-        body.pack(fill="both", expand=True)
-
-        card = card_frame(body)
-        card.pack(side="left", fill="y", padx=(0, 16))
-        inner = ttk.Frame(card, style="Card.TFrame", padding=16)
-        inner.pack()
-        ttk.Label(inner, text="Update Stock", style="CardTitle.TLabel").pack(anchor="w", pady=(0, 8))
-        ttk.Label(inner, text="Medicine", style="Card.TLabel").pack(anchor="w")
-        self.med_var = tk.StringVar()
-        self.combo = ttk.Combobox(inner, textvariable=self.med_var, state="readonly", width=34)
-        self.combo.pack(fill="x", pady=(0, 8))
-        ttk.Label(inner, text="Quantity", style="Card.TLabel").pack(anchor="w")
-        self.qty_var = tk.StringVar(value="1")
-        ttk.Entry(inner, textvariable=self.qty_var).pack(fill="x", pady=(0, 8))
-        ttk.Label(inner, text="Reason (for removing stock)", style="Card.TLabel").pack(anchor="w")
-        self.reason_var = tk.StringVar()
-        ttk.Combobox(inner, textvariable=self.reason_var, width=34,
-                     values=["Expired", "Damaged", "Returned to supplier", "Stock correction"]
-                     ).pack(fill="x", pady=(0, 12))
-        ttk.Button(inner, text="Add Stock", style="Primary.TButton",
-                   command=self.add_stock).pack(fill="x", pady=3)
-        ttk.Button(inner, text="Remove Stock", style="Danger.TButton",
-                   command=self.remove_stock).pack(fill="x", pady=3)
-
-        right = ttk.Frame(body)
-        right.pack(side="left", fill="both", expand=True)
-        ttk.Label(right, text="Recent stock history", style="CardTitle.TLabel",
-                  background=C["bg"]).pack(anchor="w", pady=(0, 6))
-        frame, self.tree = make_table(
-            right, [("time", "Time", 150, "w"), ("name", "Medicine", 170, "w"),
-                    ("change", "Change", 70, "center"), ("reason", "Reason", 150, "w"),
-                    ("user", "User", 90, "w")], height=16)
-        frame.pack(fill="both", expand=True)
-
-    def refresh(self):
-        meds = self.db.run("SELECT id, name, quantity FROM medicines ORDER BY name")
-        self.options = {f"{m['id']} - {m['name']} (stock: {m['quantity']})": m["id"] for m in meds}
-        self.combo.configure(values=list(self.options))
-        self.med_var.set("")
-        logs = self.db.run("SELECT * FROM stock_log ORDER BY id DESC LIMIT 50")
-        fill_table(self.tree, [
-            (None, (l["log_time"].strftime("%Y-%m-%d %H:%M"), l["medicine_name"],
-                    f"{l['change']:+d}", l["reason"], l["username"]), ()) for l in logs])
-
-    def read_inputs(self):
-        if self.med_var.get() not in self.options:
-            raise ValueError("Please choose a medicine.")
-        return self.options[self.med_var.get()], parse_int(self.qty_var.get(), "Quantity", 1)
-
-    def add_stock(self):
-        try:
-            med_id, qty = self.read_inputs()
-        except ValueError as e:
-            messagebox.showwarning("Check input", str(e))
-            return
-        with self.db.transaction() as cur:
-            cur.execute("UPDATE medicines SET quantity = quantity + %s WHERE id = %s "
-                        "RETURNING name, quantity", (qty, med_id))
-            med = cur.fetchone()
-            cur.execute("INSERT INTO stock_log(medicine_name, change, reason, username) "
-                        "VALUES (%s, %s, %s, %s)", (med["name"], qty, "New stock received", self.app.user))
-        messagebox.showinfo("Stock updated", f"{med['name']}: new stock is {med['quantity']}.")
-        self.qty_var.set("1")
-        self.refresh()
-
-    def remove_stock(self):
-        try:
-            med_id, qty = self.read_inputs()
-        except ValueError as e:
-            messagebox.showwarning("Check input", str(e))
-            return
-        reason = self.reason_var.get().strip()
-        if not reason:
-            messagebox.showwarning("Reason needed", "Please write a reason for removing stock.")
-            return
-        with self.db.transaction() as cur:
-            cur.execute("UPDATE medicines SET quantity = quantity - %s "
-                        "WHERE id = %s AND quantity >= %s RETURNING name, quantity",
-                        (qty, med_id, qty))
-            med = cur.fetchone()
-            if med:
-                cur.execute("INSERT INTO stock_log(medicine_name, change, reason, username) "
-                            "VALUES (%s, %s, %s, %s)", (med["name"], -qty, reason, self.app.user))
-        if not med:
-            messagebox.showwarning("Not enough stock", "That much stock is not available.")
-            return
-        messagebox.showinfo("Stock updated", f"{med['name']}: new stock is {med['quantity']}.")
-        self.qty_var.set("1")
-        self.reason_var.set("")
-        self.refresh()
-
-
-class BillingPage(Page):
-    def __init__(self, parent, app):
-        super().__init__(parent, app)
-        self.cart = {}    # medicine_id -> {"id", "name", "price", "qty"}
-        self.rows = {}
-        self.header("New Bill")
-        self.status_var = tk.StringVar()
-        ttk.Label(self, textvariable=self.status_var, foreground=C["primary_dark"],
-                  font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(0, 6))
-        body = ttk.Frame(self)
-        body.pack(fill="both", expand=True)
-        body.columnconfigure(0, weight=3)
-        body.columnconfigure(1, weight=2)
-        body.rowconfigure(0, weight=1)
-
-        # ----- left: medicine list -----
-        left = ttk.Frame(body)
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, 16))
-        bar = ttk.Frame(left)
-        bar.pack(fill="x", pady=(0, 8))
-        ttk.Label(bar, text="Search medicine:").pack(side="left")
-        self.search_var = tk.StringVar()
-        ttk.Entry(bar, textvariable=self.search_var, width=30).pack(side="left", padx=8)
-        self.search_var.trace_add("write", lambda *_: self.load_medicines())
-        frame, self.med_tree = make_table(
-            left, [("name", "Medicine", 190, "w"), ("price", "Price", 80, "e"),
-                   ("qty", "Stock", 60, "center"), ("expiry", "Expiry", 95, "center")], height=14)
-        frame.pack(fill="both", expand=True)
-        self.med_tree.bind("<Double-1>", lambda _e: self.add_to_cart())
-        add_bar = ttk.Frame(left)
-        add_bar.pack(fill="x", pady=(10, 0))
-        ttk.Label(add_bar, text="Quantity:").pack(side="left")
-        self.qty_var = tk.StringVar(value="1")
-        qty_spin = ttk.Spinbox(add_bar, from_=1, to=9999, textvariable=self.qty_var, width=7)
-        qty_spin.pack(side="left", padx=8)
-        qty_spin.bind("<Return>", lambda _e: self.add_to_cart())
-        ttk.Button(add_bar, text="Add to Cart", style="Primary.TButton",
-                   command=self.add_to_cart).pack(side="left")
-        ttk.Label(add_bar, text="(double-click bhi chalta hai)",
-                  foreground=C["muted"]).pack(side="left", padx=10)
-
-        # ----- right: cart -----
-        right = card_frame(body)
-        right.grid(row=0, column=1, sticky="nsew")
-        inner = ttk.Frame(right, style="Card.TFrame", padding=14)
-        inner.pack(fill="both", expand=True)
-        ttk.Label(inner, text="Cart", style="CardTitle.TLabel").pack(anchor="w")
-        frame, self.cart_tree = make_table(
-            inner, [("name", "Medicine", 130, "w"), ("qty", "Qty", 45, "center"),
-                    ("price", "Price", 70, "e"), ("total", "Total", 80, "e")], height=7)
-        frame.pack(fill="both", expand=True, pady=8)
-        self.cart_tree.bind("<<TreeviewSelect>>", self.on_cart_select)
-        self.cart_tree.bind("<Double-1>", lambda _e: self.qty_entry.focus_set())
-
-        qrow = ttk.Frame(inner, style="Card.TFrame")
-        qrow.pack(fill="x", pady=(0, 8))
-        ttk.Label(qrow, text="Change quantity:", style="Card.TLabel").pack(side="left")
-        ttk.Button(qrow, text="-", width=3, style="Neutral.TButton",
-                   command=lambda: self.change_qty(-1)).pack(side="left", padx=(8, 2))
-        self.cart_qty_var = tk.StringVar()
-        self.qty_entry = ttk.Entry(qrow, textvariable=self.cart_qty_var, width=6, justify="center")
-        self.qty_entry.pack(side="left", padx=2)
-        self.qty_entry.bind("<Return>", lambda _e: self.set_qty())
-        ttk.Button(qrow, text="+", width=3, style="Neutral.TButton",
-                   command=lambda: self.change_qty(1)).pack(side="left", padx=2)
-        ttk.Button(qrow, text="Set", style="Primary.TButton",
-                   command=self.set_qty).pack(side="left", padx=(6, 0))
-
-        row = ttk.Frame(inner, style="Card.TFrame")
-        row.pack(fill="x", pady=(0, 8))
-        ttk.Button(row, text="Remove Item", style="Neutral.TButton",
-                   command=self.remove_selected).pack(side="left")
-        ttk.Button(row, text="Clear Cart", style="Neutral.TButton",
-                   command=self.clear_cart).pack(side="left", padx=6)
-
-        tot = ttk.Frame(inner, style="Card.TFrame")
-        tot.pack(fill="x")
-        tot.columnconfigure(0, weight=1)
-        ttk.Label(tot, text="Subtotal", style="Card.TLabel").grid(row=0, column=0, sticky="w")
-        self.subtotal_lbl = ttk.Label(tot, text=money(0), style="Card.TLabel")
-        self.subtotal_lbl.grid(row=0, column=1, sticky="e")
-        ttk.Label(tot, text="Discount (%)", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=6)
-        self.discount_var = tk.StringVar(value="0")
-        ttk.Entry(tot, textvariable=self.discount_var, width=10, justify="right").grid(
-            row=1, column=1, sticky="e")
-        self.discount_var.trace_add("write", lambda *_: self.update_totals())
-        ttk.Label(tot, text="Discount amount", style="Card.TLabel").grid(row=2, column=0, sticky="w")
-        self.discount_lbl = ttk.Label(tot, text=money(0), style="Card.TLabel")
-        self.discount_lbl.grid(row=2, column=1, sticky="e")
-        ttk.Label(tot, text="TOTAL", style="CardBig.TLabel").grid(row=3, column=0, sticky="w", pady=(6, 0))
-        self.total_lbl = ttk.Label(tot, text=money(0), style="CardBig.TLabel")
-        self.total_lbl.grid(row=3, column=1, sticky="e", pady=(6, 0))
-        ttk.Button(inner, text="Complete Sale", style="Primary.TButton",
-                   command=self.complete_sale).pack(fill="x", pady=(14, 0))
-
-    def refresh(self):
-        self.load_medicines()
-
-    def load_medicines(self):
-        rows = self.db.search_medicines(self.search_var.get())
-        self.rows = {r["id"]: r for r in rows}
-        fill_table(self.med_tree, [
-            (str(r["id"]), (r["name"], f"{r['price']:.2f}", r["quantity"], r["expiry"]),
-             medicine_status(r)[1]) for r in rows])
-
-    # ----- cart maths -----
-    def subtotal(self):
-        return sum(i["price"] * i["qty"] for i in self.cart.values())
-
-    def discount_percent(self):
-        try:
-            pct = float(self.discount_var.get() or 0)
-        except ValueError:
-            pct = 0
-        return min(max(pct, 0), 100)
-
-    def update_totals(self):
-        sub = self.subtotal()
-        discount = round(sub * self.discount_percent() / 100, 2)
-        self.subtotal_lbl.configure(text=money(sub))
-        self.discount_lbl.configure(text="- " + money(discount))
-        self.total_lbl.configure(text=money(sub - discount))
-
-    def refresh_cart(self, select=None):
-        fill_table(self.cart_tree, [
-            (str(i["id"]), (i["name"], i["qty"], f"{i['price']:.2f}",
-                            f"{i['price'] * i['qty']:.2f}"), ())
-            for i in self.cart.values()])
-        self.update_totals()
-        if select in self.cart:
-            self.cart_tree.selection_set(str(select))
-        else:
-            self.cart_qty_var.set("")
-
-    # ----- cart actions -----
-    def add_to_cart(self):
-        selected = self.med_tree.selection()
-        if not selected:
-            messagebox.showinfo("Select medicine", "Please select a medicine from the list first.")
-            return
-        med = self.rows[int(selected[0])]
-        try:
-            qty = parse_int(self.qty_var.get(), "Quantity", 1)
-        except ValueError as e:
-            messagebox.showwarning("Check input", str(e))
-            return
-        if med["expiry"] < date.today():
-            messagebox.showwarning("Expired", f"{med['name']} is expired and cannot be sold.")
-            return
-        in_cart = self.cart[med["id"]]["qty"] if med["id"] in self.cart else 0
-        available = med["quantity"] - in_cart
-        if qty > available:
-            messagebox.showwarning("Not enough stock", f"Only {available} left in stock.")
-            return
-        if med["id"] in self.cart:
-            self.cart[med["id"]]["qty"] += qty
-        else:
-            self.cart[med["id"]] = {"id": med["id"], "name": med["name"],
-                                    "price": float(med["price"]), "qty": qty}
-        self.qty_var.set("1")
-        self.refresh_cart(select=med["id"])
-
-    def selected_cart_id(self):
-        selected = self.cart_tree.selection()
-        return int(selected[0]) if selected else None
-
-    def on_cart_select(self, _event=None):
-        medicine_id = self.selected_cart_id()
-        if medicine_id in self.cart:
-            self.cart_qty_var.set(str(self.cart[medicine_id]["qty"]))
-
-    def change_qty(self, delta):
-        medicine_id = self.selected_cart_id()
-        if medicine_id is None:
-            messagebox.showinfo("Select item", "Pehle cart mein se koi item select karein.")
-            return
-        self.apply_qty(medicine_id, self.cart[medicine_id]["qty"] + delta)
-
-    def set_qty(self):
-        medicine_id = self.selected_cart_id()
-        if medicine_id is None:
-            messagebox.showinfo("Select item", "Pehle cart mein se koi item select karein.")
-            return
-        try:
-            qty = parse_int(self.cart_qty_var.get(), "Quantity", 1)
-        except ValueError as e:
-            messagebox.showwarning("Check input", str(e))
-            return
-        self.apply_qty(medicine_id, qty)
-
-    def apply_qty(self, medicine_id, qty):
-        if qty <= 0:                      # "-" dabane se quantity 0 ho to item hat jata hai
-            self.cart.pop(medicine_id, None)
-            self.refresh_cart()
-            return
-        med = self.db.run("SELECT quantity FROM medicines WHERE id = %s",
-                          (medicine_id,), fetch="one")
-        available = med["quantity"] if med else 0
-        if qty > available:
-            messagebox.showwarning("Not enough stock", f"Only {available} in stock.")
-            self.cart_qty_var.set(str(self.cart[medicine_id]["qty"]))
-            return
-        self.cart[medicine_id]["qty"] = qty
-        self.refresh_cart(select=medicine_id)
-
-    def remove_selected(self):
-        medicine_id = self.selected_cart_id()
-        if medicine_id is not None:
-            self.cart.pop(medicine_id, None)
-            self.refresh_cart()
-
-    def clear_cart(self):
-        self.cart.clear()
-        self.discount_var.set("0")
-        self.refresh_cart()
-
-    # ----- finish the bill -----
-    def complete_sale(self):
-        if not self.cart:
-            messagebox.showinfo("Empty cart", "Please add at least one medicine.")
-            return
-        try:
-            percent = parse_float(self.discount_var.get() or "0", "Discount %")
-        except ValueError as e:
-            messagebox.showwarning("Check input", str(e))
-            return
-        if percent > 100:
-            messagebox.showwarning("Discount", "Discount cannot be more than 100%.")
-            return
-        subtotal = round(self.subtotal(), 2)
-        discount = round(subtotal * percent / 100, 2)
-        total = round(subtotal - discount, 2)
-        if not messagebox.askyesno(
-                "Confirm sale",
-                f"Subtotal: {money(subtotal)}\nDiscount ({percent:g}%): {money(discount)}\n"
-                f"Total: {money(total)}\n\nComplete this sale?"):
-            return
-        items = list(self.cart.values())
-        try:
-            sale_id, when = self.db.save_sale(self.app.user, items, subtotal, percent, discount, total)
-        except ValueError as e:
-            messagebox.showerror("Sale failed", f"{e}\nNothing was saved. Please check the cart.")
-            self.load_medicines()
-            return
-        text = build_receipt(sale_id, self.app.user, when, items, subtotal, discount, total, percent)
-        path = save_receipt(sale_id, text)
-        self.clear_cart()
-        self.load_medicines()
-        printed = False
-        if load_printer_config()["auto_print"] == "yes":
-            try:
-                print_thermal(text)
-                printed = True
-            except Exception as e:
-                messagebox.showerror(
-                    "Printer error",
-                    f"Bill #{sale_id} save ho gaya, lekin print nahi hua:\n{e}")
-        if printed:
-            self.status_var.set(f"Bill #{sale_id} saved and printed.  Total: {money(total)}")
-        else:
-            self.status_var.set(f"Bill #{sale_id} saved.  Total: {money(total)}")
-            ReceiptWindow(self, text, path)
-
-
-class ReportsPage(Page):
-    def __init__(self, parent, app):
-        super().__init__(parent, app)
-        self.header("Sales Reports")
-        bar = ttk.Frame(self)
-        bar.pack(fill="x", pady=(0, 10))
-        today = date.today().isoformat()
-        self.from_var, self.to_var = tk.StringVar(value=today), tk.StringVar(value=today)
-        ttk.Label(bar, text="From (YYYY-MM-DD):").pack(side="left")
-        ttk.Entry(bar, textvariable=self.from_var, width=12).pack(side="left", padx=(6, 14))
-        ttk.Label(bar, text="To:").pack(side="left")
-        ttk.Entry(bar, textvariable=self.to_var, width=12).pack(side="left", padx=(6, 14))
-        ttk.Button(bar, text="Show Report", style="Primary.TButton", command=self.refresh).pack(side="left")
-
-        self.summary = tk.StringVar()
-        ttk.Label(self, textvariable=self.summary, font=("Segoe UI", 12, "bold"),
-                  foreground=C["primary_dark"]).pack(anchor="w", pady=(0, 10))
-
-        body = ttk.Frame(self)
-        body.pack(fill="both", expand=True)
-        body.columnconfigure(0, weight=3)
-        body.columnconfigure(1, weight=2)
-        body.rowconfigure(1, weight=1)
-        ttk.Label(body, text="Bills (double-click to view receipt)", style="CardTitle.TLabel",
-                  background=C["bg"]).grid(row=0, column=0, sticky="w", pady=(0, 6))
-        ttk.Label(body, text="Top selling medicines", style="CardTitle.TLabel",
-                  background=C["bg"]).grid(row=0, column=1, sticky="w", padx=(12, 0), pady=(0, 6))
-        f1, self.bills_tree = make_table(
-            body, [("id", "Bill", 50, "center"), ("time", "Time", 140, "w"),
-                   ("cashier", "Cashier", 90, "w"), ("pct", "Disc %", 60, "center"),
-                   ("discount", "Discount", 80, "e"),
-                   ("total", "Total", 100, "e")], height=14)
-        f1.grid(row=1, column=0, sticky="nsew")
-        self.bills_tree.bind("<Double-1>", self.open_receipt)
-        f2, self.items_tree = make_table(
-            body, [("name", "Medicine", 150, "w"), ("qty", "Sold", 55, "center"),
-                   ("amount", "Amount", 90, "e")], height=14)
-        f2.grid(row=1, column=1, sticky="nsew", padx=(12, 0))
-
-    def refresh(self):
-        try:
-            start = parse_date(self.from_var.get(), "From date")
-            end = parse_date(self.to_var.get(), "To date")
-        except ValueError as e:
-            messagebox.showwarning("Check input", str(e))
-            return
-        bills = self.db.run(
-            "SELECT id, sale_time, cashier, discount_percent, discount, total FROM sales "
-            "WHERE sale_time::date BETWEEN %s AND %s ORDER BY id DESC", (start, end))
-        items = self.db.run(
-            "SELECT si.medicine_name, SUM(si.quantity) AS qty, SUM(si.line_total) AS amount "
-            "FROM sale_items si JOIN sales s ON s.id = si.sale_id "
-            "WHERE s.sale_time::date BETWEEN %s AND %s "
-            "GROUP BY si.medicine_name ORDER BY qty DESC LIMIT 10", (start, end))
-        total = sum(float(b["total"]) for b in bills)
-        disc = sum(float(b["discount"]) for b in bills)
-        self.summary.set(f"Bills: {len(bills)}      Total sales: {money(total)}      "
-                         f"Discounts given: {money(disc)}")
-        fill_table(self.bills_tree, [
-            (str(b["id"]), (b["id"], b["sale_time"].strftime("%Y-%m-%d %H:%M"), b["cashier"],
-                            f"{float(b['discount_percent']):g}%", f"{b['discount']:.2f}",
-                            f"{b['total']:.2f}"), ()) for b in bills])
-        fill_table(self.items_tree, [
-            (None, (i["medicine_name"], i["qty"], f"{i['amount']:.2f}"), ()) for i in items])
-
-    def open_receipt(self, _event=None):
-        selected = self.bills_tree.selection()
-        if not selected:
-            return
-        sale = self.db.run("SELECT * FROM sales WHERE id = %s", (int(selected[0]),), fetch="one")
-        rows = self.db.run("SELECT * FROM sale_items WHERE sale_id = %s ORDER BY id", (sale["id"],))
-        items = [{"name": r["medicine_name"], "qty": r["quantity"], "price": float(r["price"])} for r in rows]
-        text = build_receipt(sale["id"], sale["cashier"], sale["sale_time"], items,
-                             sale["subtotal"], sale["discount"], sale["total"],
-                             sale["discount_percent"])
-        ReceiptWindow(self, text)
-
-
-class UsersPage(Page):
-    def __init__(self, parent, app):
-        super().__init__(parent, app)
-        self.header("Staff Accounts")
-        body = ttk.Frame(self)
-        body.pack(fill="both", expand=True)
-        card = card_frame(body)
-        card.pack(side="left", fill="y", padx=(0, 16))
-        inner = ttk.Frame(card, style="Card.TFrame", padding=16)
-        inner.pack()
-        ttk.Label(inner, text="Add New Account", style="CardTitle.TLabel").pack(anchor="w", pady=(0, 8))
-        self.user_var, self.pass_var, self.role_var = tk.StringVar(), tk.StringVar(), tk.StringVar(value="cashier")
-        ttk.Label(inner, text="Username", style="Card.TLabel").pack(anchor="w")
-        ttk.Entry(inner, textvariable=self.user_var, width=26).pack(fill="x", pady=(0, 8))
-        ttk.Label(inner, text="Password", style="Card.TLabel").pack(anchor="w")
-        ttk.Entry(inner, textvariable=self.pass_var, show="*").pack(fill="x", pady=(0, 8))
-        ttk.Label(inner, text="Role", style="Card.TLabel").pack(anchor="w")
-        ttk.Combobox(inner, textvariable=self.role_var, values=["cashier", "admin"],
-                     state="readonly").pack(fill="x", pady=(0, 12))
-        ttk.Button(inner, text="Add Account", style="Primary.TButton", command=self.add).pack(fill="x", pady=3)
-        ttk.Button(inner, text="Delete Selected", style="Danger.TButton", command=self.delete).pack(fill="x", pady=3)
-        frame, self.tree = make_table(
-            body, [("username", "Username", 200, "w"), ("role", "Role", 100, "center")], height=14)
-        frame.pack(side="left", fill="both", expand=True)
-
-    def refresh(self):
-        rows = self.db.run("SELECT username, role FROM users ORDER BY username")
-        fill_table(self.tree, [(r["username"], (r["username"], r["role"]), ()) for r in rows])
-
-    def add(self):
-        username, password = self.user_var.get().strip(), self.pass_var.get()
-        if not username:
-            messagebox.showwarning("Check input", "Please enter a username.")
-            return
-        if len(password) < 4:
-            messagebox.showwarning("Weak password", "Password must be at least 4 characters.")
-            return
-        try:
-            self.db.run("INSERT INTO users VALUES (%s, %s, %s)",
-                        (username, hash_password(password), self.role_var.get()), fetch=None)
-        except psycopg2.IntegrityError:
-            messagebox.showwarning("Duplicate", "This username already exists.")
-            return
-        self.user_var.set("")
-        self.pass_var.set("")
-        self.refresh()
-
-    def delete(self):
-        selected = self.tree.selection()
-        if not selected:
-            messagebox.showinfo("Delete", "Please select an account first.")
-            return
-        username = selected[0]
-        if username == self.app.user:
-            messagebox.showwarning("Not allowed", "You cannot delete the account you are using.")
-            return
-        if messagebox.askyesno("Delete account", f"Delete account '{username}'?"):
-            self.db.run("DELETE FROM users WHERE username = %s", (username,), fetch=None)
-            self.refresh()
-
-
-# ============================ MAIN APP ============================
-def connect_database(root):
-    cfg = load_db_config()
-    while True:
-        try:
-            ensure_database(cfg)
-            db = Database(cfg)
-            db.init_schema()
-            return db
-        except (psycopg2.Error, ValueError) as error:
-            dialog = DbSettingsDialog(root, cfg, str(error))
-            root.wait_window(dialog)
-            if not dialog.saved:
-                return None
-            cfg = load_db_config()
-
-
-class PharmacyApp(tk.Tk):
-    def __init__(self):
-        super().__init__()
-        self.title(f"{APP_NAME} - Pharmacy Management System")
-        self.configure(bg=C["bg"])
-        self.minsize(1100, 660)
-        center_window(self, 1200, 720)
-        setup_style(self)
-        self.db = None
-        self.user = None
-        self.role = None
-        tk.Label(self, text="Connecting to database...", bg=C["bg"], fg=C["muted"],
-                 font=("Segoe UI", 14)).pack(expand=True)
-        self.protocol("WM_DELETE_WINDOW", self.on_close)
-        self.after(200, self.start)
-
-    def report_callback_exception(self, exc, val, tb):
-        messagebox.showerror("Error", f"Something went wrong:\n\n{val}")
-
-    def on_close(self):
-        """Band karte waqt din mein ek baar apne aap backup ban jata hai."""
-        try:
-            if self.db is not None and self.user is not None and not backup_exists_today():
-                make_backup(self.db)
-        except Exception:
-            pass
-        self.destroy()
-
-    def backup_now(self):
-        folder = make_backup(self.db)
-        messagebox.showinfo("Backup done", f"Backup yahan save ho gaya:\n{os.path.abspath(folder)}")
-
-    def open_printer_settings(self):
-        PrinterSettingsDialog(self)
-
-    def clear(self):
-        for widget in self.winfo_children():
-            widget.destroy()
-
-    def start(self):
-        self.db = connect_database(self)
-        if self.db is None:
-            self.destroy()
-            return
-        self.show_login()
-
-    # ---------- login ----------
-    def show_login(self):
-        self.clear()
-        self.user = self.role = None
-        wrap = tk.Frame(self, bg=C["primary"])
-        wrap.pack(fill="both", expand=True)
-        card = tk.Frame(wrap, bg="white", padx=44, pady=36)
-        card.place(relx=0.5, rely=0.5, anchor="center")
-        tk.Label(card, text=APP_NAME, font=("Segoe UI", 24, "bold"), bg="white",
-                 fg=C["primary_dark"]).pack()
-        tk.Label(card, text="Pharmacy Management System", bg="white",
-                 fg=C["muted"]).pack(pady=(0, 22))
-        user_var, pass_var = tk.StringVar(), tk.StringVar()
-        tk.Label(card, text="Username", bg="white", anchor="w").pack(fill="x")
-        user_entry = ttk.Entry(card, textvariable=user_var, width=32)
-        user_entry.pack(pady=(0, 10))
-        tk.Label(card, text="Password", bg="white", anchor="w").pack(fill="x")
-        pass_entry = ttk.Entry(card, textvariable=pass_var, show="*", width=32)
-        pass_entry.pack(pady=(0, 18))
-
-        def attempt(_event=None):
-            row = self.db.run("SELECT * FROM users WHERE username = %s",
-                              (user_var.get().strip(),), fetch="one")
-            if row and check_password(pass_var.get(), row["password_hash"]):
-                self.user, self.role = row["username"], row["role"]
-                self.build_main()
-            else:
-                messagebox.showerror("Login failed", "Wrong username or password.")
-                pass_var.set("")
-
-        ttk.Button(card, text="Login", style="Primary.TButton", command=attempt).pack(fill="x")
-        user_entry.bind("<Return>", attempt)
-        pass_entry.bind("<Return>", attempt)
-        user_entry.focus()
-
-    # ---------- main layout ----------
-    def build_main(self):
-        self.clear()
-        side = tk.Frame(self, bg=C["side"], width=230)
-        side.pack(side="left", fill="y")
-        side.pack_propagate(False)
-        tk.Label(side, text=APP_NAME, bg=C["side"], fg="white",
-                 font=("Segoe UI", 16, "bold")).pack(anchor="w", padx=20, pady=(24, 2))
-        tk.Label(side, text=f"{self.user} ({self.role})", bg=C["side"],
-                 fg=C["side_text"]).pack(anchor="w", padx=20, pady=(0, 24))
-
-        content = ttk.Frame(self)
-        content.pack(side="right", fill="both", expand=True)
-
-        nav = [("Dashboard", DashboardPage, True), ("Billing", BillingPage, False),
-               ("Medicines", MedicinesPage, False), ("Stock", StockPage, True),
-               ("Reports", ReportsPage, True), ("Users", UsersPage, True)]
-        self.pages, self.nav_buttons = {}, {}
-        for label, page_class, admin_only in nav:
-            if admin_only and self.role != "admin":
-                continue
-            page = page_class(content, self)
-            page.place(relx=0, rely=0, relwidth=1, relheight=1)
-            self.pages[label] = page
-            button = tk.Button(side, text=f"   {label}", anchor="w", bg=C["side"], fg="white",
-                               activebackground=C["side_hover"], activeforeground="white",
-                               relief="flat", bd=0, font=("Segoe UI", 11), padx=10, pady=10,
-                               cursor="hand2", command=lambda n=label: self.show_page(n))
-            button.pack(fill="x", padx=10, pady=2)
-            self.nav_buttons[label] = button
-
-        bottom = tk.Frame(side, bg=C["side"])
-        bottom.pack(side="bottom", fill="x", pady=16)
-        extras = [("Change Password", lambda: ChangePasswordDialog(self, self.db, self.user)),
-                  ("Logout", self.show_login)]
-        if self.role == "admin":
-            extras = [("Printer Settings", self.open_printer_settings),
-                      ("Backup Now", self.backup_now)] + extras
-        for text, cmd in extras:
-            tk.Button(bottom, text=f"   {text}", anchor="w", bg=C["side"], fg=C["side_text"],
-                      activebackground=C["side_hover"], activeforeground="white", relief="flat",
-                      bd=0, font=("Segoe UI", 10), padx=10, pady=8, cursor="hand2",
-                      command=cmd).pack(fill="x", padx=10)
-
-        self.show_page("Dashboard" if self.role == "admin" else "Billing")
-
-    def show_page(self, name):
-        for label, button in self.nav_buttons.items():
-            button.configure(bg=C["side_hover"] if label == name else C["side"])
-        page = self.pages[name]
-        page.refresh()
-        page.tkraise()
-
+    table.tag_configure("expired", background="#fecaca")
+    table.tag_configure("low", background="#fef08a")
+    return table
+
+def fill_table(table, rows, colour=None, use_id=False):
+    # colour = (quantity column, expiry column): Status likhta hai aur row ko rang deta hai
+    table.delete(*table.get_children())
+    for row in rows:
+        tag = ""
+        if colour is not None:
+            status, tag = status_of(row[colour[1]], row[colour[0]])
+            row = tuple(row) + (status,)
+        table.insert("", "end", iid=str(row[0]) if use_id else None, values=row, tags=(tag,))
+
+def selected_values(table, message=""):
+    chosen = table.selection()
+    if len(chosen) == 0:
+        if message != "":
+            messagebox.showinfo("Select", message)
+        return None
+    return table.item(chosen[0], "values")
+
+def clear_content():
+    for widget in content.winfo_children():
+        widget.destroy()
+    box.clear()
+
+def page_title(text):
+    tk.Label(content, text=text, font=("Segoe UI", 20, "bold"), bg=BG, fg=DARK).pack(anchor="w", padx=20, pady=(15, 5))
+
+# LOGIN AND MAIN WINDOW 
+def show_login():
+    for widget in root.winfo_children():
+        widget.destroy()
+    canvas = tk.Canvas(root, highlightthickness=0, bg=DARK)
+    canvas.pack(fill="both", expand=True)
+    picture = os.path.join(os.path.dirname(os.path.abspath(__file__)), "login_bg.png")
+    if os.path.exists(picture):
+        canvas.image = tk.PhotoImage(file=picture)
+        canvas.create_image(0, 0, image=canvas.image, anchor="nw")
+    card = tk.Frame(canvas, bg="white", padx=40, pady=30)
+    card.place(relx=0.5, rely=0.5, anchor="center")
+    tk.Label(card, text=APP_NAME, font=("Segoe UI", 22, "bold"), bg="white", fg=GREEN).pack(pady=(0, 15))
+    form_entry(card, "user", "Username")
+    form_entry(card, "pass", "Password", "*")
+    make_button(card, "Login", do_login).pack(fill="x", pady=(10, 0))
+    box["user"].focus_set()
+    root.bind("<Return>", do_login)
+
+def do_login(event=None):
+    global current_user
+    name = box["user"].get().strip()
+    rows = run("SELECT password_hash FROM users WHERE username = %s", (name,), fetch=True)
+    if len(rows) == 0 or not check_password(box["pass"].get(), rows[0][0]):
+        messagebox.showerror("Login failed", "Wrong username or password.")
+        return
+    current_user = name
+    root.unbind("<Return>")
+    show_main()
+
+def show_main():
+    global content
+    for widget in root.winfo_children():
+        widget.destroy()
+    side = tk.Frame(root, bg=SIDE, width=200)
+    side.pack(side="left", fill="y")
+    side.pack_propagate(False)
+    tk.Label(side, text=APP_NAME, bg=SIDE, fg="white", font=("Segoe UI", 16, "bold")).pack(pady=(25, 2))
+    tk.Label(side, text=current_user, bg=SIDE, fg="#99f6e4").pack(pady=(0, 25))
+    for text, page in [("Dashboard", show_dashboard), ("Billing", show_billing), ("Medicines", show_medicines),
+                       ("Stock", show_stock), ("Reports", show_reports), ("Users", show_users)]:
+        make_button(side, text, page).pack(fill="x", padx=12, pady=3)
+    make_button(side, "Logout", show_login, "#b91c1c").pack(side="bottom", fill="x", padx=12, pady=15)
+    content = tk.Frame(root, bg=BG)
+    content.pack(side="right", fill="both", expand=True)
+    cart.clear()
+    show_dashboard()
+
+# DASHBOARD 
+def show_dashboard():
+    clear_content()
+    page_title("Dashboard")
+    limit = date.today() + timedelta(days=EXPIRY_DAYS)
+    count = run("SELECT (SELECT COUNT(*) FROM medicines), (SELECT COUNT(*) FROM medicines WHERE quantity <= %s), "
+                "(SELECT COUNT(*) FROM medicines WHERE expiry <= %s), "
+                "(SELECT COALESCE(SUM(total), 0) FROM sales WHERE sale_time::date = CURRENT_DATE)", (LOW_STOCK, limit), fetch=True)[0]
+    cards = make_frame(content, padx=12, pady=10)
+    for title, value, color in [("Total Medicines", count[0], GREEN), ("Low Stock Items", count[1], "#ca8a04"),
+                                ("Expired / Expiring Soon", count[2], "#dc2626"), ("Today's Sales", "Rs. " + format(float(count[3]), ",.2f"), "#2563eb")]:
+        card = make_frame(cards, "left", "none", 8, 0, "white")
+        tk.Label(card, text=title, bg="white", fg="#64748b").pack(anchor="w", padx=20, pady=(10, 0))
+        tk.Label(card, text=str(value), bg="white", fg=color, font=("Segoe UI", 20, "bold")).pack(anchor="w", padx=20, pady=(0, 10))
+    area = make_frame(content, fill="both", pady=(10, 15))
+    for title, columns, sql, value, colour in [
+            ("Low Stock Medicines", ["Medicine", "Stock"], "SELECT name, quantity, expiry FROM medicines WHERE quantity <= %s ORDER BY quantity", LOW_STOCK, (1, 2)),
+            ("Expired / Expiring Soon", ["Medicine", "Expiry"], "SELECT name, expiry, quantity FROM medicines WHERE expiry <= %s ORDER BY expiry", limit, (2, 1))]:
+        part = make_frame(area, "left", "both", 6)
+        tk.Label(part, text=title, bg=BG, font=("Segoe UI", 12, "bold")).pack(anchor="w")
+        fill_table(make_table(part, columns, [250, 100], 14), run(sql, (value,), fetch=True), colour)
+
+
+# MEDICINES 
+def show_medicines():
+    clear_content()
+    page_title("Medicines")
+    bar = make_frame(content, pady=(0, 10))
+    tk.Label(bar, text="Search:", bg=BG).pack(side="left")
+    make_entry(bar, "search", 32, "", load_medicines)
+    body = make_frame(content, fill="both", pady=(0, 15))
+    card = make_card(body, "Medicine Details")
+    for key, label in [("name", "Name"), ("company", "Company"), ("price", "Price (Rs.)"), ("qty", "Opening stock"), ("expiry", "Expiry (YYYY-MM-DD)")]:
+        form_entry(card, key, label)
+    for text, command, color in [("Add Medicine", add_medicine, GREEN), ("Update Selected", update_medicine, "#2563eb"),
+                                 ("Delete Selected", delete_medicine, "#b91c1c"), ("Clear Form", clear_form, "#64748b")]:
+        make_button(card, text, command, color).pack(fill="x", pady=3)
+    box["tree"] = make_table(body, ["ID", "Name", "Company", "Price", "Quantity", "Expiry", "Status"], [38, 150, 100, 65, 70, 90, 90], 16, "left")
+    box["tree"].bind("<<TreeviewSelect>>", pick_medicine)
+    load_medicines()
+
+def load_medicines(event=None):
+    text = "%" + box["search"].get().strip() + "%"
+    fill_table(box["tree"], run("SELECT id, name, company, price, quantity, expiry FROM medicines "
+                                "WHERE name ILIKE %s OR company ILIKE %s ORDER BY name", (text, text), fetch=True), (4, 5))
+
+def pick_medicine(event=None):
+    values = selected_values(box["tree"])
+    if values is not None:
+        for key, value in zip(["name", "company", "price", "qty", "expiry"], values[1:6]):
+            set_entry(box[key], value)
+
+def clear_form():
+    for key in ["name", "company", "price", "qty", "expiry"]:
+        box[key].delete(0, "end")
+    box["tree"].selection_remove(box["tree"].selection())
+
+def read_form(need_qty):
+    name, price = box["name"].get().strip(), read_number(box["price"].get(), float)
+    qty, expiry = read_number(box["qty"].get(), int), read_date(box["expiry"].get())
+    if name == "" or price is None or price < 0 or expiry is None or (need_qty and (qty is None or qty < 0)):
+        messagebox.showwarning("Check input", "Name, price, expiry (YYYY-MM-DD) and opening stock are required.")
+        return None
+    return name, box["company"].get().strip(), price, qty, expiry
+
+def add_medicine():
+    data = read_form(True)
+    if data is None:
+        return
+    try:
+        run("INSERT INTO medicines(name, company, price, quantity, expiry) VALUES (%s, %s, %s, %s, %s)", data)
+    except psycopg2.IntegrityError:
+        messagebox.showwarning("Duplicate", "This medicine already exists.")
+        return
+    if data[3] > 0:
+        run("INSERT INTO stock_log(medicine_name, change, reason, username) VALUES (%s, %s, %s, %s)", (data[0], data[3], "Opening stock", current_user))
+    clear_form()
+    load_medicines()
+
+def update_medicine():
+    values = selected_values(box["tree"], "Please select a medicine first.")
+    if values is None:
+        return
+    data = read_form(False)
+    if data is None:
+        return
+    try:
+        run("UPDATE medicines SET name = %s, company = %s, price = %s, expiry = %s WHERE id = %s", (data[0], data[1], data[2], data[4], values[0]))
+    except psycopg2.IntegrityError:
+        messagebox.showwarning("Duplicate", "This medicine already exists.")
+    load_medicines()
+
+def delete_medicine():
+    values = selected_values(box["tree"], "Please select a medicine first.")
+    if values is not None and messagebox.askyesno("Delete", "Delete " + values[1] + "?"):
+        run("DELETE FROM medicines WHERE id = %s", (values[0],))
+        clear_form()
+        load_medicines()
+
+# BILLING
+def show_billing():
+    clear_content()
+    page_title("Billing")
+    area = make_frame(content, fill="both", pady=(0, 15))
+    right = make_card(area, "Cart")
+    left = make_frame(area, "left", "both", 0)
+    bar = make_frame(left, padx=0, pady=(0, 4))
+    tk.Label(bar, text="Search:", bg=BG).pack(side="left")
+    make_entry(bar, "search", 24, "", load_bill_medicines)
+    box["meds"] = make_table(left, ["ID", "Medicine", "Price", "Stock", "Expiry"], [40, 190, 70, 60, 90], 16)
+    box["meds"].bind("<Double-1>", add_to_cart)
+    bar = make_frame(left, padx=0, pady=6)
+    tk.Label(bar, text="Quantity:", bg=BG).pack(side="left")
+    make_entry(bar, "add_qty", 6, "1")
+    make_button(bar, "Add to Cart", add_to_cart).pack(side="left")
+    box["cart"] = make_table(right, ["ID", "Medicine", "Price", "Qty", "Total"], [35, 130, 60, 40, 65], 10)
+    box["cart"].bind("<<TreeviewSelect>>", show_cart_qty)
+    bar = make_frame(right, padx=0, pady=6, bg="white")
+    make_button(bar, "-", lambda: change_qty("minus"), "#64748b").pack(side="left")
+    make_entry(bar, "cart_qty", 4)
+    make_button(bar, "+", lambda: change_qty("plus"), "#64748b").pack(side="left")
+    make_button(bar, "Set", lambda: change_qty("set"), "#2563eb").pack(side="left", padx=6)
+    make_button(bar, "Remove", lambda: change_qty("remove"), "#b91c1c").pack(side="left")
+    bar = make_frame(right, padx=0, pady=(0, 6), bg="white")
+    tk.Label(bar, text="Discount %:", bg="white").pack(side="left")
+    make_entry(bar, "discount", 6, "0", update_totals)
+    box["totals"] = tk.Label(right, bg="white", justify="left", font=("Courier New", 11, "bold"))
+    box["totals"].pack(anchor="w")
+    make_button(right, "Complete Sale", complete_sale, "#16a34a").pack(fill="x", pady=(8, 3))
+    make_button(right, "Clear Cart", clear_cart, "#64748b").pack(fill="x")
+    load_bill_medicines()
+    refresh_cart()
+
+def load_bill_medicines(event=None):
+    text = "%" + box["search"].get().strip() + "%"
+    fill_table(box["meds"], run("SELECT id, name, price, quantity, expiry FROM medicines WHERE name ILIKE %s ORDER BY name", (text,), fetch=True), (3, 4))
+
+def add_to_cart(event=None):
+    values = selected_values(box["meds"])
+    qty = read_number(box["add_qty"].get(), int)
+    if values is None or qty is None or qty <= 0:
+        messagebox.showinfo("Add to cart", "Select a medicine and type a quantity of 1 or more.")
+        return
+    med_id = int(values[0])
+    already = cart[med_id][2] if med_id in cart else 0
+    if read_date(values[4]) < date.today():
+        messagebox.showwarning("Expired", values[1] + " is expired and cannot be sold.")
+    elif already + qty > int(values[3]):
+        messagebox.showwarning("Stock", "Only " + values[3] + " in stock.")
+    else:
+        cart[med_id] = [values[1], float(values[2]), already + qty]
+        refresh_cart(med_id)
+
+def cart_totals():
+    subtotal = 0
+    for name, price, qty in cart.values():
+        subtotal += price * qty
+    percent = read_number(box["discount"].get(), float)
+    if percent is None or percent < 0 or percent > 100:
+        percent = 0
+    discount = round(subtotal * percent / 100, 2)
+    return subtotal, percent, discount, round(subtotal - discount, 2)
+
+def update_totals(event=None):
+    subtotal, percent, discount, total = cart_totals()
+    box["totals"].config(text="Subtotal : " + format(subtotal, ".2f") + "\nDiscount : " + format(discount, ".2f") + "\nTOTAL    : " + format(total, ".2f"))
+
+def refresh_cart(keep_id=None):
+    rows = []
+    for med_id in cart:
+        name, price, qty = cart[med_id]
+        rows.append((med_id, name, format(price, ".2f"), qty, format(price * qty, ".2f")))
+    fill_table(box["cart"], rows, use_id=True)
+    if keep_id in cart:
+        box["cart"].selection_set(str(keep_id))
+    update_totals()
+
+def show_cart_qty(event=None):
+    values = selected_values(box["cart"])
+    if values is not None:
+        set_entry(box["cart_qty"], values[3])
+
+def change_qty(how):
+    values = selected_values(box["cart"], "Please select an item in the cart first.")
+    if values is None:
+        return
+    med_id = int(values[0])
+    qty = read_number(box["cart_qty"].get(), int)
+    if how == "plus":
+        qty = cart[med_id][2] + 1
+    elif how == "minus":
+        qty = cart[med_id][2] - 1
+    elif how == "remove":
+        qty = 0
+    if qty is None or qty < 0:
+        messagebox.showinfo("Quantity", "Type a whole number in the box first.")
+        return
+    stock = run("SELECT quantity FROM medicines WHERE id = %s", (med_id,), fetch=True)[0][0]
+    if qty > stock:
+        messagebox.showwarning("Stock", "Only " + str(stock) + " in stock.")
+    elif qty <= 0:
+        del cart[med_id]
+    else:
+        cart[med_id][2] = qty
+    refresh_cart(med_id)
+
+
+def clear_cart():
+    cart.clear()
+    set_entry(box["discount"], "0")
+    refresh_cart()
+
+
+def complete_sale():
+    if len(cart) == 0:
+        messagebox.showinfo("Empty cart", "Please add medicines to the cart first.")
+        return
+    subtotal, percent, discount, total = cart_totals()
+    if not messagebox.askyesno("Confirm sale", "Total: Rs. " + format(total, ".2f") + "\n\nComplete this sale?"):
+        return
+    when, items = datetime.now(), []
+    try:
+        with conn.cursor() as cur:      # bill, items, stock aur log: sab ek saath save hote hain, warna kuch nahi
+            cur.execute("INSERT INTO sales(sale_time, cashier, subtotal, discount, total, discount_percent) VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+                        (when, current_user, subtotal, discount, total, percent))
+            sale_id = cur.fetchone()[0]
+            for med_id in cart:
+                name, price, qty = cart[med_id]
+                cur.execute("UPDATE medicines SET quantity = quantity - %s WHERE id = %s AND quantity >= %s AND expiry >= CURRENT_DATE", (qty, med_id, qty))
+                if cur.rowcount == 0:
+                    raise Exception(name + " is out of stock or expired.")
+                cur.execute("INSERT INTO sale_items(sale_id, medicine_name, price, quantity, line_total) VALUES (%s, %s, %s, %s, %s)",
+                            (sale_id, name, price, qty, price * qty))
+                cur.execute("INSERT INTO stock_log(medicine_name, change, reason, username) VALUES (%s, %s, %s, %s)",
+                            (name, -qty, "Bill #" + str(sale_id), current_user))
+                items.append((name, qty, price))
+        conn.commit()
+    except Exception as error:
+        conn.rollback()
+        messagebox.showerror("Sale failed", str(error))
+        return
+    text = make_receipt(sale_id, when, items, subtotal, percent, discount, total)
+    cart.clear()
+    show_billing()
+    show_receipt(text, sale_id)
+
+# STOCK 
+def show_stock():
+    clear_content()
+    page_title("Stock Management")
+    top = make_frame(content)
+    card = make_card(top, "Change Stock")
+    form_entry(card, "qty", "Quantity")
+    tk.Label(card, text="Reason (used when removing stock)", bg="white").pack(anchor="w")
+    box["reason"] = ttk.Combobox(card, values=["Expired", "Damaged", "Lost", "Returned to supplier"], state="readonly", width=23)
+    box["reason"].current(0)
+    box["reason"].pack(fill="x", pady=(0, 8))
+    make_button(card, "Add Stock", lambda: change_stock(1, "New stock received"), "#16a34a").pack(fill="x", pady=3)
+    make_button(card, "Remove Stock", lambda: change_stock(-1, box["reason"].get()), "#b91c1c").pack(fill="x", pady=3)
+    box["meds"] = make_table(top, ["ID", "Medicine", "Stock", "Expiry", "Status"], [40, 230, 70, 100, 100], 8, "left")
+    tk.Label(content, text="Stock History (last 50)", bg=BG, font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=20, pady=(12, 2))
+    box["history"] = make_table(make_frame(content, fill="both", pady=(0, 15)), ["Time", "Medicine", "Change", "Reason", "User"], [150, 230, 80, 250, 100], 9)
+    fill_table(box["meds"], run("SELECT id, name, quantity, expiry FROM medicines ORDER BY name", fetch=True), (2, 3))
+    fill_table(box["history"], run("SELECT to_char(log_time, 'YYYY-MM-DD HH24:MI'), medicine_name, change, reason, username "
+                                   "FROM stock_log ORDER BY id DESC LIMIT 50", fetch=True))
+
+def change_stock(sign, reason):
+    values = selected_values(box["meds"])
+    qty = read_number(box["qty"].get(), int)
+    if values is None or qty is None or qty <= 0:
+        messagebox.showwarning("Check input", "Select a medicine and type a quantity of 1 or more.")
+        return
+    rows = run("UPDATE medicines SET quantity = quantity + %s WHERE id = %s AND quantity + %s >= 0 RETURNING quantity",
+               (sign * qty, values[0], sign * qty), fetch=True)
+    if len(rows) == 0:
+        messagebox.showwarning("Stock", "Not enough stock to remove.")
+        return
+    run("INSERT INTO stock_log(medicine_name, change, reason, username) VALUES (%s, %s, %s, %s)", (values[1], sign * qty, reason, current_user))
+    messagebox.showinfo("Stock updated", values[1] + ": new stock is " + str(rows[0][0]) + ".")
+    show_stock()
+
+# REPORTS 
+def show_reports():
+    clear_content()
+    page_title("Sales Reports")
+    bar = make_frame(content, pady=5)
+    for key, label in [("from", "From:"), ("to", "To:")]:
+        tk.Label(bar, text=label, bg=BG).pack(side="left")
+        make_entry(bar, key, 12, str(date.today()), suggest_dates)
+    make_button(bar, "Show Report", load_report).pack(side="left", padx=10)
+    tk.Label(bar, text="Type a few digits (e.g. 2026-12), then pick the date.", bg=BG, fg="#64748b").pack(side="left")
+    box["suggest"] = tk.Listbox(content, width=14, activestyle="none", bg="white", relief="solid", bd=1)
+    box["suggest"].bind("<<ListboxSelect>>", pick_suggestion)
+    box["summary"] = tk.Label(content, bg=BG, font=("Segoe UI", 12, "bold"), fg=DARK)
+    box["summary"].pack(anchor="w", padx=20, pady=6)
+    area = make_frame(content, fill="both", pady=(0, 15))
+    box["bills"] = make_table(area, ["Bill No", "Time", "Cashier", "Subtotal", "Discount", "Total"], [70, 180, 120, 110, 110, 110], 16)
+    load_report()
+
+def suggest_dates(event):
+    # date ke kuch harf likhne par neeche wo dates aati hain jin din bill bane
+    entry, typed = event.widget, event.widget.get().strip()
+    box["suggest"].place_forget()
+    if typed == "" or event.keysym in ("Return", "Tab", "Escape"):
+        return
+    days = run("SELECT DISTINCT to_char(sale_time::date, 'YYYY-MM-DD') FROM sales ORDER BY 1 DESC", fetch=True)
+    matches = [day[0] for day in days if day[0].startswith(typed) and day[0] != typed][:6]
+    if len(matches) == 0:
+        return
+    box["active"] = entry
+    box["suggest"].delete(0, "end")
+    for day in matches:
+        box["suggest"].insert("end", day)
+    box["suggest"].config(height=len(matches))
+    box["suggest"].place(x=entry.winfo_rootx() - content.winfo_rootx(), y=entry.winfo_rooty() - content.winfo_rooty() + entry.winfo_height())
+    box["suggest"].lift()
+
+def pick_suggestion(event):
+    chosen = box["suggest"].curselection()
+    if len(chosen) > 0:
+        set_entry(box["active"], box["suggest"].get(chosen[0]))
+        box["suggest"].place_forget()
+
+def load_report():
+    box["suggest"].place_forget()
+    start, end = read_date(box["from"].get()), read_date(box["to"].get())
+    if start is None or end is None:
+        messagebox.showwarning("Date", "Please enter dates like 2026-12-31.")
+        return
+    period = "sale_time::date BETWEEN %s AND %s"
+    fill_table(box["bills"], run("SELECT id, to_char(sale_time, 'YYYY-MM-DD HH24:MI'), cashier, subtotal, discount, total FROM sales WHERE "
+                                 + period + " ORDER BY id DESC", (start, end), fetch=True))
+    bills, total, discount = run("SELECT COUNT(*), COALESCE(SUM(total), 0), COALESCE(SUM(discount), 0) FROM sales WHERE " + period, (start, end), fetch=True)[0]
+    box["summary"].config(text="Bills: " + str(bills) + "     Total sales: Rs. " + format(total, ",.2f") + "     Discounts given: Rs. " + format(discount, ",.2f"))
+
+# USERS 
+def show_users():
+    clear_content()
+    page_title("Users")
+    body = make_frame(content, fill="both", pady=(0, 15))
+    card = make_card(body, "User Details")
+    form_entry(card, "username", "Username")
+    form_entry(card, "password", "Password", "*")
+    make_button(card, "Add User", add_user).pack(fill="x", pady=3)
+    make_button(card, "Delete Selected", delete_user, "#b91c1c").pack(fill="x", pady=3)
+    box["users"] = make_table(body, ["Username"], [400], 16, "left")
+    fill_table(box["users"], run("SELECT username FROM users ORDER BY username", fetch=True))
+
+def add_user():
+    name, password = box["username"].get().strip(), box["password"].get()
+    if name == "" or len(password) < 6:
+        messagebox.showwarning("Check input", "Username is required and the password needs at least 6 characters.")
+        return
+    try:
+        run("INSERT INTO users VALUES (%s, %s, 'admin')", (name, hash_password(password)))
+    except psycopg2.IntegrityError:
+        messagebox.showwarning("Duplicate", "This username already exists.")
+        return
+    show_users()
+
+def delete_user():
+    values = selected_values(box["users"], "Please select a user first.")
+    if values is not None and values[0] == current_user:
+        messagebox.showwarning("Not allowed", "You cannot delete the user you are logged in as.")
+    elif values is not None and messagebox.askyesno("Delete", "Delete user " + values[0] + "?"):
+        run("DELETE FROM users WHERE username = %s", (values[0],))
+        show_users()
+
+# START 
+def main():
+    global root
+    root = tk.Tk()
+    root.title(APP_NAME + " - Pharmacy Management System")
+    root.geometry("1150x700")
+    ttk.Style().theme_use("clam")
+    ttk.Style().configure("Treeview", rowheight=26)
+    ttk.Style().configure("TEntry", padding=5)
+    if connect_database():
+        show_login()
+        root.mainloop()
 
 if __name__ == "__main__":
-    PharmacyApp().mainloop()
+    main()
